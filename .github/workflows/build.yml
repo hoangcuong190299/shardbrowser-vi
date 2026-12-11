@@ -50,11 +50,13 @@ jobs:
           if info['draft'] or info['prerelease'] or not re.fullmatch(r'v\d+\.\d+\.\d+',tag): raise ValueError('Not a stable release')
           commit=get(upstream+'/commits/'+tag)['sha']
           if not re.fullmatch(r'[0-9a-f]{40}',commit): raise ValueError('Invalid SHA')
-          release='vi-'+tag
+          release='vi-'+tag+'-portable'
           if os.environ.get('REBUILD')=='true': release+='-r'+os.environ['GITHUB_RUN_ID']+'-'+os.environ['GITHUB_RUN_ATTEMPT']
           existing=get('repos/'+os.environ['GITHUB_REPOSITORY']+'/releases/tags/'+release,True)
           if existing and existing.get('draft'): raise ValueError('Existing draft: inspect or delete it before retrying')
-          if existing and not any(a['name']=='SHA256SUMS.txt' for a in existing.get('assets',[])): raise ValueError('Existing incomplete release')
+          if existing:
+              required={'SHA256SUMS.txt',f'ShardBrowser-Vietnamese-{tag}-x64-setup.exe',f'ShardBrowser-Vietnamese-{tag}-x64-portable.exe'}
+              if not required.issubset({a['name'] for a in existing.get('assets',[]) if a.get('size',0)>0}): raise ValueError('Existing incomplete release; inspect or use Rebuild')
           with open(os.environ['GITHUB_OUTPUT'],'a') as f:
               for k,v in {'tag':tag,'commit':commit,'release':release,'needed':'false' if existing else 'true'}.items(): print(k+'='+v,file=f)
           print(tag,commit,'already published' if existing else 'build required')
@@ -107,17 +109,50 @@ jobs:
           $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
           npm run tauri -- build --bundles nsis --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Collect installer and checksum
-        shell: pwsh
+      - name: Collect setup, portable launcher and SHA-256 checksums
+        shell: python
         env:
           UP_TAG: ${{ needs.discover.outputs.tag }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $files = @(Get-ChildItem upstream/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis -Filter '*.exe' -File)
-          if ($files.Count -ne 1) { throw 'Expected exactly one NSIS installer' }
-          Copy-Item $files[0].FullName "result/ShardBrowser-Vietnamese-$env:UP_TAG-x64-setup.exe"
-          $sums = @(Get-ChildItem result -File | Sort-Object Name | ForEach-Object { "$( (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() )  $($_.Name)" })
-          $sums | Set-Content result/SHA256SUMS.txt -Encoding ascii
+          import hashlib, json, os, pathlib, shutil, struct, tomllib
+          root = pathlib.Path('upstream/src-tauri')
+          rel = root / 'target/x86_64-pc-windows-msvc/release'
+          out = pathlib.Path('result')
+          out.mkdir(exist_ok=True)
+          tag = os.environ['UP_TAG']
+          prefix = f'ShardBrowser-Vietnamese-{tag}-x64'
+          installers = sorted((rel / 'bundle/nsis').glob('*.exe'))
+          if len(installers) != 1:
+              raise SystemExit(f'Expected exactly one NSIS installer: {installers}')
+          # Match upstream's portable packaging: copy the compiled launcher,
+          # NOT the installer and NOT a downloaded release binary.
+          pkg = tomllib.loads((root / 'Cargo.toml').read_text(encoding='utf-8'))['package']['name']
+          product = json.loads((root / 'tauri.conf.json').read_text(encoding='utf-8'))['productName']
+          names = list(dict.fromkeys([product + '.exe', pkg + '.exe']))
+          if any(pathlib.Path(n).name != n or '/' in n or '\\' in n for n in names):
+              raise SystemExit('Invalid launcher executable name')
+          portable = next((rel / n for n in names if (rel / n).is_file()), None)
+          if portable is None:
+              raise SystemExit(f'No compiled launcher in {rel}; expected {names}')
+          # Confirm the raw launcher is a Windows x64 PE executable.
+          with portable.open('rb') as f:
+              if f.read(2) != b'MZ':
+                  raise SystemExit('Portable launcher is not a PE executable')
+              f.seek(0x3c)
+              offset = struct.unpack('<I', f.read(4))[0]
+              f.seek(offset)
+              if f.read(4) != b'PE\x00\x00' or f.read(2) != b'\x64\x86':
+                  raise SystemExit('Portable launcher is not x86-64 PE')
+          shutil.copyfile(installers[0], out / (prefix + '-setup.exe'))
+          shutil.copyfile(portable, out / (prefix + '-portable.exe'))
+          sums = []
+          for f in sorted(out.iterdir()):
+              if f.is_file() and f.name != 'SHA256SUMS.txt':
+                  with f.open('rb') as stream:
+                      digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+                  sums.append(f'{digest}  {f.name}')
+          (out / 'SHA256SUMS.txt').write_text('\n'.join(sums)+'\n', encoding='ascii', newline='\n')
+          print('Collected setup and portable from the same build:', prefix)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-vi
@@ -134,7 +169,7 @@ jobs:
         with:
           name: windows-vi
           path: result
-      - name: Publish installer (never execute it)
+      - name: Publish setup and portable (never execute them)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -145,5 +180,5 @@ jobs:
           set -euo pipefail
           cd result
           sha256sum -c SHA256SUMS.txt
-          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "ShardBrowser Vietnamese $UP_TAG" --notes "Upstream: ProxyShard/ShardBrowser@$UP_COMMIT. Unofficial Vietnamese build, unsigned; see build-info.json and translations-pending.json. New untranslated text falls back to English. Test in a VM before use." ./*
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "ShardBrowser Vietnamese $UP_TAG" --notes "Upstream: ProxyShard/ShardBrowser@$UP_COMMIT. Unofficial Vietnamese build, unsigned. Choose -portable.exe for installer-free use or -setup.exe to install. Both use the same compiled launcher; portable requires WebView2. See build-info.json and translations-pending.json. New untranslated text falls back to English. Test in a VM before use." ./*
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
