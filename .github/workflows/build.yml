@@ -1,0 +1,149 @@
+name: ShardBrowser Vietnamese Auto Build
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Leave blank for latest stable release, or enter v2.1.5'
+        required: false
+        type: string
+      rebuild:
+        description: 'Rebuild even if already released (new release tag)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: shard-vi-build
+  cancel-in-progress: false
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      commit: ${{ steps.resolve.outputs.commit }}
+      release: ${{ steps.resolve.outputs.release }}
+      needed: ${{ steps.resolve.outputs.needed }}
+    steps:
+      - name: Resolve stable release and immutable commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUEST_TAG: ${{ inputs.tag }}
+          REBUILD: ${{ inputs.rebuild }}
+        shell: python
+        run: |
+          import json, os, re, urllib.request, urllib.error
+          def get(path, missing=False):
+              req=urllib.request.Request('https://api.github.com/'+path,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'})
+              try:
+                  with urllib.request.urlopen(req,timeout=45) as r: return json.load(r)
+              except urllib.error.HTTPError as e:
+                  if missing and e.code==404: return None
+                  raise
+          upstream='repos/ProxyShard/ShardBrowser'
+          tag=os.environ.get('REQUEST_TAG','').strip()
+          if tag and not re.fullmatch(r'v\d+\.\d+\.\d+',tag): raise ValueError('Invalid tag')
+          info=get(upstream+'/releases/'+('tags/'+tag if tag else 'latest'))
+          tag=info['tag_name']
+          if info['draft'] or info['prerelease'] or not re.fullmatch(r'v\d+\.\d+\.\d+',tag): raise ValueError('Not a stable release')
+          commit=get(upstream+'/commits/'+tag)['sha']
+          if not re.fullmatch(r'[0-9a-f]{40}',commit): raise ValueError('Invalid SHA')
+          release='vi-'+tag
+          if os.environ.get('REBUILD')=='true': release+='-r'+os.environ['GITHUB_RUN_ID']+'-'+os.environ['GITHUB_RUN_ATTEMPT']
+          existing=get('repos/'+os.environ['GITHUB_REPOSITORY']+'/releases/tags/'+release,True)
+          if existing and existing.get('draft'): raise ValueError('Existing draft: inspect or delete it before retrying')
+          if existing and not any(a['name']=='SHA256SUMS.txt' for a in existing.get('assets',[])): raise ValueError('Existing incomplete release')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              for k,v in {'tag':tag,'commit':commit,'release':release,'needed':'false' if existing else 'true'}.items(): print(k+'='+v,file=f)
+          print(tag,commit,'already published' if existing else 'build required')
+  build:
+    needs: discover
+    if: needs.discover.outputs.needed == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          path: automation
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ProxyShard/ShardBrowser
+          ref: ${{ needs.discover.outputs.commit }}
+          persist-credentials: false
+          path: upstream
+      - name: Run local patch tests and prepare
+        shell: pwsh
+        env:
+          UP_TAG: ${{ needs.discover.outputs.tag }}
+          UP_COMMIT: ${{ needs.discover.outputs.commit }}
+        run: |
+          python -m unittest discover -s automation/tests -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python automation/scripts/prepare.py --source upstream --tag $env:UP_TAG --commit $env:UP_COMMIT --out result
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Set Rust target
+        run: rustup target add x86_64-pc-windows-msvc
+      - name: Install locked frontend dependencies
+        working-directory: upstream
+        run: npm ci --no-audit --no-fund
+      - name: Upstream translation checks
+        working-directory: upstream
+        run: npm run check:i18n
+      - name: Build Windows installer
+        working-directory: upstream
+        shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: '4'
+          CARGO_TARGET_DIR: ${{ github.workspace }}\upstream\src-tauri\target
+        run: |
+          $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
+          npm run tauri -- build --bundles nsis --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Collect installer and checksum
+        shell: pwsh
+        env:
+          UP_TAG: ${{ needs.discover.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem upstream/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis -Filter '*.exe' -File)
+          if ($files.Count -ne 1) { throw 'Expected exactly one NSIS installer' }
+          Copy-Item $files[0].FullName "result/ShardBrowser-Vietnamese-$env:UP_TAG-x64-setup.exe"
+          $sums = @(Get-ChildItem result -File | Sort-Object Name | ForEach-Object { "$( (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() )  $($_.Name)" })
+          $sums | Set-Content result/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-vi
+          path: result/*
+          if-no-files-found: error
+          retention-days: 14
+  publish:
+    needs: [discover, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-vi
+          path: result
+      - name: Publish installer (never execute it)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UP_TAG: ${{ needs.discover.outputs.tag }}
+          UP_COMMIT: ${{ needs.discover.outputs.commit }}
+          RELEASE_TAG: ${{ needs.discover.outputs.release }}
+        run: |
+          set -euo pipefail
+          cd result
+          sha256sum -c SHA256SUMS.txt
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "ShardBrowser Vietnamese $UP_TAG" --notes "Upstream: ProxyShard/ShardBrowser@$UP_COMMIT. Unofficial Vietnamese build, unsigned; see build-info.json and translations-pending.json. New untranslated text falls back to English. Test in a VM before use." ./*
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
